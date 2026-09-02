@@ -54,7 +54,7 @@
 const { useState, useEffect, useMemo, useRef } = React;
 
 const STORAGE_KEY = "delivery-earnings-v1";
-const APP_VERSION = "2026-07-22.4";
+const APP_VERSION = "2026-09-01.1";
 
 /* ---------- services · farby z fotky + gradienty (čierny text čitateľný) ---------- */
 const SERVICES = {
@@ -110,6 +110,19 @@ const waitingGaps = (orders) => {
 };
 const mean = (arr) => arr.length ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : null;
 
+/* presné vzťahy medzi susednými objednávkami (podľa času prijatia): čakanie ALEBO prekryv */
+const orderRelations = (orders) => {
+  const s = [...orders].sort((a, b) => (a.received < b.received ? -1 : 1));
+  const rel = [];
+  for (let i = 1; i < s.length; i++) {
+    const prev = s[i - 1], next = s[i];
+    if (!prev.delivered) { rel.push({ prevId: prev.id, nextId: next.id, gapMin: null, overlap: true }); continue; }
+    const g = Math.round((new Date(next.received) - new Date(prev.delivered)) / 60000);
+    rel.push({ prevId: prev.id, nextId: next.id, gapMin: g, overlap: g < 0 });
+  }
+  return rel;
+};
+
 const nedorucWord = (n) => n === 1 ? "nedoručená" : (n >= 2 && n <= 4) ? "nedoručené" : "nedoručených";
 const objWord = (n) => n === 1 ? "objednávka" : (n >= 2 && n <= 4) ? "objednávky" : "objednávok";
 
@@ -156,6 +169,9 @@ const Icon = ({ name, size = 20, stroke = 2, fill = false }) => {
     trophy: <React.Fragment><path d="M7 4h10v4a5 5 0 0 1-10 0z" /><path d="M7 6H4v1a3 3 0 0 0 3 3M17 6h3v1a3 3 0 0 1-3 3" /><path d="M12 13v4M8.5 20.5h7M10 17.5h4" /></React.Fragment>,
     delivered: <React.Fragment><circle cx="12" cy="12" r="8.5" /><path d="M8.5 12l2.4 2.4L15.5 9.5" /></React.Fragment>,
     chevrondown: <path d="M5 9l7 7 7-7" />,
+    chevronup: <path d="M5 15l7-7 7 7" />,
+    warn: <React.Fragment><path d="M12 3.2 2.2 20.5h19.6z" /><path d="M12 9.5v4.3M12 17.2h.01" /></React.Fragment>,
+    chat: <path d="M21 11.5a8.4 8.4 0 0 1-8.4 8.4 8.3 8.3 0 0 1-3.8-.9L3 21l1.9-5.8a8.3 8.3 0 0 1-.9-3.8A8.4 8.4 0 0 1 12.5 3a8.4 8.4 0 0 1 8.5 8.5z" />,
   };
   return <svg {...c} style={{ display: "block" }}>{P2[name] || null}</svg>;
 };
@@ -197,6 +213,7 @@ const shareText = async (text, toast) => {
 /* ---------- keypad sheet ---------- */
 const Keypad = ({ config, onConfirm, onCancel, onClear }) => {
   const [str, setStr] = useState(config.initial || "");
+  const [dbl, setDbl] = useState(false);
   const s = config.service ? SERVICES[config.service] : null;
   const grad = s ? s.grad : "linear-gradient(135deg, #2A2A2E 0%, #111 130%)";
   const glow = s ? s.glow : "rgba(0,0,0,0.35)";
@@ -233,6 +250,13 @@ const Keypad = ({ config, onConfirm, onCancel, onClear }) => {
           <span style={{ fontSize: 52, fontWeight: 800, fontFamily: MONO, color: ok || str ? INK : P.faint, letterSpacing: "-0.02em" }}>{disp}</span>
           <span style={{ fontSize: 34, fontWeight: 700, fontFamily: MONO, color: P.dim, marginLeft: 4 }}>€</span>
         </div>
+        {config.kind === "order" && (
+          <button onClick={() => setDbl((v) => !v)} className="press" style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 7,
+            margin: "0 auto 14px", padding: "9px 16px", borderRadius: 999, background: dbl ? "#111" : P.soft, color: dbl ? "#fff" : P.dim,
+            fontSize: 13, fontWeight: 700, fontFamily: SANS, width: "fit-content" }}>
+            {dbl && <Icon name="check" size={14} stroke={3} />} Dvojitá objednávka
+          </button>
+        )}
         <div style={{ display: "grid", gridTemplateColumns: "repeat(3,1fr)", gap: 9 }}>
           {keys.map((k) => (
             <button key={k} onClick={() => press(k)} className="press"
@@ -241,7 +265,7 @@ const Keypad = ({ config, onConfirm, onCancel, onClear }) => {
             </button>
           ))}
         </div>
-        <button onClick={() => ok && onConfirm(val)} disabled={!ok} className="press"
+        <button onClick={() => ok && onConfirm(val, dbl)} disabled={!ok} className="press"
           style={{ width: "100%", marginTop: 12, height: 62, borderRadius: 18, background: ok ? grad : P.soft, color: ok ? ink : P.faint,
             fontSize: 18, fontWeight: 800, fontFamily: SANS, display: "flex", alignItems: "center", justifyContent: "center", gap: 9,
             boxShadow: ok ? `0 8px 22px ${glow}` : "none", opacity: ok ? 1 : 0.7 }}>
@@ -285,13 +309,13 @@ const PickerSheet = ({ title, options, selected, onPick, onCancel }) => (
 );
 
 /* ---------- order card ---------- */
-const OrderCard = ({ o, i, onDeliver, onUndeliver, onDelete, onShare, onComp }) => {
+const OrderCard = ({ o, i, overlap, onDeliver, onUndeliver, onDelete, onShare, onComp, onToggleDouble }) => {
   const s = SERVICES[o.service];
   const [confirmDel, setConfirmDel] = useState(false);
   const delivered = !!o.delivered;
   const dmin = delivered ? durMin(o.received, o.delivered) : null;
   const comp = o.compensation || 0;
-  const canComp = o.service === "bistro" && delivered;
+  const canComp = delivered;
   useEffect(() => { if (!confirmDel) return; const t = setTimeout(() => setConfirmDel(false), 2600); return () => clearTimeout(t); }, [confirmDel]);
   return (
     <div className="card-in lift" style={{ "--i": i, position: "relative", borderRadius: 20, marginBottom: 10, overflow: "hidden",
@@ -308,7 +332,7 @@ const OrderCard = ({ o, i, onDeliver, onUndeliver, onDelete, onShare, onComp }) 
             </div>
           </div>
           <div style={{ textAlign: "right" }}>
-            <div style={{ fontSize: 24, fontWeight: 900, color: INK, fontFamily: MONO, letterSpacing: "-0.02em" }}>{eur(amt(o))}</div>
+            <div style={{ fontSize: 24, fontWeight: 900, color: INK, fontFamily: MONO, letterSpacing: "-0.02em" }}>{eur(amt(o))}{o.double && <span style={{ fontSize: 13, marginLeft: 4 }}>2×</span>}</div>
             {comp > 0 && <div style={{ fontSize: 11, color: "rgba(0,0,0,0.6)", fontFamily: MONO, marginTop: 1 }}>{eur(o.amount)} + komp {eur(comp)}</div>}
           </div>
         </div>
@@ -327,6 +351,14 @@ const OrderCard = ({ o, i, onDeliver, onUndeliver, onDelete, onShare, onComp }) 
             <button onClick={() => onComp(o)} className="press" style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12, fontWeight: 700, color: INK, background: "rgba(255,255,255,0.5)", padding: "5px 11px", borderRadius: 999, fontFamily: SANS }}>
               <Icon name={comp > 0 ? "coins" : "plus"} size={13} /> {comp > 0 ? "upraviť kompenzáciu" : "kompenzácia"}
             </button>
+          )}
+          <button onClick={() => onToggleDouble(o.id)} className="press" style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12, fontWeight: 800, color: o.double ? "#fff" : INK, background: o.double ? "#111" : "rgba(255,255,255,0.32)", padding: "5px 11px", borderRadius: 999, fontFamily: SANS }}>
+            2× {o.double ? "dvojitá" : "označiť dvojitú"}
+          </button>
+          {overlap && (
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12, fontWeight: 800, color: "#B3261E", background: "rgba(229,72,77,0.18)", padding: "5px 11px", borderRadius: 999, fontFamily: SANS }}>
+              <Icon name="warn" size={13} /> prekryv
+            </span>
           )}
         </div>
 
@@ -353,17 +385,43 @@ const OrderCard = ({ o, i, onDeliver, onUndeliver, onDelete, onShare, onComp }) 
   );
 };
 
+/* ---------- gap / overlap divider between cards ---------- */
+const GapDivider = ({ rel }) => {
+  if (rel.overlap) {
+    return (
+      <div className="rise" style={{ display: "flex", alignItems: "center", gap: 8, margin: "0 4px 10px", padding: "9px 13px",
+        background: "rgba(229,72,77,0.08)", border: "1px dashed rgba(229,72,77,0.4)", borderRadius: 13 }}>
+        <span style={{ color: "#E5484D", display: "flex", flexShrink: 0 }}><Icon name="warn" size={15} /></span>
+        <span style={{ fontSize: 12.5, fontWeight: 700, color: "#B3261E", fontFamily: SANS }}>Prekrývajúce sa objednávky</span>
+      </div>
+    );
+  }
+  if (rel.gapMin == null) return null;
+  return (
+    <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, margin: "0 4px 10px", fontSize: 11.5, color: P.faint, fontFamily: MONO }}>
+      <span style={{ flex: 1, height: 1, background: P.line }} />
+      <span style={{ display: "inline-flex", alignItems: "center", gap: 5, whiteSpace: "nowrap" }}><Icon name="timer" size={12} /> čakanie {durText(rel.gapMin)}</span>
+      <span style={{ flex: 1, height: 1, background: P.line }} />
+    </div>
+  );
+};
+
 /* ---------- day section ---------- */
 const DaySection = ({ iso, orders, tips, i, onTip, ...handlers }) => {
   const total = orders.reduce((a, o) => a + amt(o), 0);
   const delivered = orders.filter((o) => o.delivered);
   const deliveredSum = delivered.reduce((a, o) => a + amt(o), 0);
-  const times = orders.map((o) => o.received).sort();
-  const first = times[0], last = times[times.length - 1];
+  const first = orders.map((o) => o.received).sort()[0];
+  const deliveredTimesSorted = delivered.map((o) => o.delivered).sort();
+  const last = deliveredTimesSorted.length ? deliveredTimesSorted[deliveredTimesSorted.length - 1] : null;
   const byS = ORDER.map((k) => { const l = orders.filter((o) => o.service === k); return { k, n: l.length, sum: l.reduce((a, o) => a + amt(o), 0) }; }).filter((x) => x.n > 0);
   const gaps = waitingGaps(orders);
   const avgWait = mean(gaps);
   const dayTip = tips[iso] || 0;
+  const relations = orderRelations(orders);
+  const relByNextId = {}; relations.forEach((r) => { relByNextId[r.nextId] = r; });
+  const overlapIds = new Set(); relations.forEach((r) => { if (r.overlap) { overlapIds.add(r.prevId); overlapIds.add(r.nextId); } });
+  const sortedDesc = orders.slice().sort((a, b) => (a.received < b.received ? 1 : -1));
   return (
     <div className="rise" style={{ "--i": i, marginBottom: 22 }}>
       {/* day header */}
@@ -379,7 +437,7 @@ const DaySection = ({ iso, orders, tips, i, onTip, ...handlers }) => {
         <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}><Icon name="hash" size={12} />{orders.length} {objWord(orders.length)}</span>
         <span>·</span>
         <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}><Icon name="delivered" size={12} />{eur(deliveredSum)} doručené</span>
-        {first && (<><span>·</span><span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}><Icon name="clock" size={12} />{hm(first)}–{hm(last)}</span></>)}
+        {first && last && (<><span>·</span><span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}><Icon name="clock" size={12} />{hm(first)}–{hm(last)}</span></>)}
         {avgWait !== null && (<><span>·</span><span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}><Icon name="timer" size={12} />čakanie ~{durText(avgWait)}</span></>)}
       </div>
       {/* by-service mini chips + tip */}
@@ -395,8 +453,11 @@ const DaySection = ({ iso, orders, tips, i, onTip, ...handlers }) => {
         </button>
       </div>
       {/* orders */}
-      {orders.slice().sort((a, b) => (a.received < b.received ? 1 : -1)).map((o, k) => (
-        <OrderCard key={o.id} o={o} i={k} {...handlers} />
+      {sortedDesc.map((o, k) => (
+        <React.Fragment key={o.id}>
+          <OrderCard o={o} i={k} overlap={overlapIds.has(o.id)} {...handlers} />
+          {k < sortedDesc.length - 1 && relByNextId[o.id] && <GapDivider rel={relByNextId[o.id]} />}
+        </React.Fragment>
       ))}
     </div>
   );
@@ -504,6 +565,28 @@ const EmptyHero = () => (
   </div>
 );
 
+/* ---------- quick status panel (pull-up above dock) ---------- */
+const QUICK_MESSAGES = ["Zatiaľ nič", "Wau idem domov", "Ešte napíšem"];
+const WHATSAPP_URL = "https://wa.me/421904613301";
+const openChat = () => { window.open(WHATSAPP_URL, "_blank"); };
+
+const QuickPanel = ({ onPick }) => (
+  <div className="pop" style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 9 }}>
+    {QUICK_MESSAGES.map((m) => (
+      <button key={m} onClick={() => onPick(m)} className="press"
+        style={{ padding: "11px 20px", borderRadius: 999, background: "rgba(255,255,255,0.88)", backdropFilter: "blur(20px) saturate(180%)", WebkitBackdropFilter: "blur(20px) saturate(180%)",
+          color: INK, fontSize: 14, fontWeight: 700, fontFamily: SANS, boxShadow: "0 10px 26px rgba(0,0,0,0.16)", border: "1px solid rgba(0,0,0,0.06)", whiteSpace: "nowrap" }}>
+        {m}
+      </button>
+    ))}
+    <button onClick={openChat} className="press"
+      style={{ padding: "11px 20px", borderRadius: 999, background: "rgba(52,199,89,0.94)", backdropFilter: "blur(20px)", WebkitBackdropFilter: "blur(20px)",
+        color: "#06371F", fontSize: 14, fontWeight: 800, fontFamily: SANS, boxShadow: "0 10px 26px rgba(52,199,89,0.4)", display: "flex", alignItems: "center", gap: 8 }}>
+      <Icon name="chat" size={16} /> Chat
+    </button>
+  </div>
+);
+
 /* ---------- app ---------- */
 const App = () => {
   const [data, setData] = useState(loadData);
@@ -515,16 +598,18 @@ const App = () => {
   const [toast, showToast] = useToast();
   const [upState, setUpState] = useState("idle");
   const [upLatest, setUpLatest] = useState("");
+  const [quickOpen, setQuickOpen] = useState(false);
   const fileRef = useRef(null);
 
   const persist = (next) => { setData(next); if (!saveData(next)) showToast("Uloženie zlyhalo"); };
 
-  const addOrder = (service, amount) => {
-    const o = { id: uid(), service, amount, compensation: 0, received: new Date().toISOString(), delivered: null };
+  const addOrder = (service, amount, isDouble) => {
+    const o = { id: uid(), service, amount, compensation: 0, received: new Date().toISOString(), delivered: null, double: !!isDouble };
     persist({ ...data, orders: [...data.orders, o] });
     setKeypad(null);
-    showToast(`${SERVICES[service].name} ${eur(amount)} pridané`);
+    showToast(`${SERVICES[service].name} ${eur(amount)}${isDouble ? " · 2×" : ""} pridané`);
   };
+  const toggleDouble = (id) => persist({ ...data, orders: data.orders.map((o) => o.id === id ? { ...o, double: !o.double } : o) });
   const deliver = (id) => persist({ ...data, orders: data.orders.map((o) => o.id === id ? { ...o, delivered: new Date().toISOString() } : o) });
   const undeliver = (id) => persist({ ...data, orders: data.orders.map((o) => o.id === id ? { ...o, delivered: null } : o) });
   const del = (id) => { persist({ ...data, orders: data.orders.filter((o) => o.id !== id) }); showToast("Zmazané"); };
@@ -653,20 +738,20 @@ const App = () => {
   };
   const doUpdate = () => { const base = location.pathname.split("?")[0]; location.href = base + "?v=" + Date.now(); };
 
-  const handlers = { onDeliver: deliver, onUndeliver: undeliver, onDelete: del, onShare: shareOrder,
-    onComp: (o) => setKeypad({ kind: "comp", service: "bistro", orderId: o.id, initial: (o.compensation || 0) > 0 ? String(o.compensation) : "" }),
+  const handlers = { onDeliver: deliver, onUndeliver: undeliver, onDelete: del, onShare: shareOrder, onToggleDouble: toggleDouble,
+    onComp: (o) => setKeypad({ kind: "comp", service: o.service, orderId: o.id, initial: (o.compensation || 0) > 0 ? String(o.compensation) : "" }),
     onTip: (date) => setKeypad({ kind: "tip", date, initial: (data.tips[date] || 0) > 0 ? String(data.tips[date]) : "" }) };
   const TABS = [["day","Dnes"],["week","Týždeň"],["month","Mesiac"],["all","Všetko"]];
 
   const keypadConfig = () => {
     if (!keypad) return null;
-    if (keypad.kind === "order") return { service: keypad.service, title: SERVICES[keypad.service].name, subtitle: "Nový zárobok", initial: "", verb: "Zapísať" };
-    if (keypad.kind === "comp") return { service: "bistro", icon: "coins", title: "Kompenzácia", subtitle: "Bistro objednávka", initial: keypad.initial, verb: "Uložiť" };
-    if (keypad.kind === "tip") return { icon: "coins", title: "Prepitné", subtitle: dayLabel(keypad.date), initial: keypad.initial, verb: "Uložiť" };
+    if (keypad.kind === "order") return { kind: "order", service: keypad.service, title: SERVICES[keypad.service].name, subtitle: "Nový zárobok", initial: "", verb: "Zapísať" };
+    if (keypad.kind === "comp") return { kind: "comp", service: keypad.service, icon: "coins", title: "Kompenzácia", subtitle: `${SERVICES[keypad.service].name} objednávka`, initial: keypad.initial, verb: "Uložiť" };
+    if (keypad.kind === "tip") return { kind: "tip", icon: "coins", title: "Prepitné", subtitle: dayLabel(keypad.date), initial: keypad.initial, verb: "Uložiť" };
     return null;
   };
-  const keypadConfirm = (val) => {
-    if (keypad.kind === "order") addOrder(keypad.service, val);
+  const keypadConfirm = (val, dbl) => {
+    if (keypad.kind === "order") addOrder(keypad.service, val, dbl);
     else if (keypad.kind === "comp") setComp(keypad.orderId, val);
     else if (keypad.kind === "tip") setTip(keypad.date, val);
   };
@@ -704,7 +789,10 @@ const App = () => {
               <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.14em", color: "rgba(255,255,255,0.6)", fontFamily: SANS, fontWeight: 700 }}>Dnes máš</div>
               <div style={{ fontSize: 44, fontWeight: 900, fontFamily: MONO, letterSpacing: "-0.03em", marginTop: 2, lineHeight: 1 }}>{eur(todayDelivered)}</div>
             </div>
-            <button onClick={shareTotal} className="press" aria-label="Zdieľať dnešok" style={{ width: 40, height: 40, borderRadius: 12, background: "rgba(255,255,255,0.12)", color: "#fff", display: "flex", alignItems: "center", justifyContent: "center" }}><Icon name="share" size={18} /></button>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <button onClick={shareTotal} className="press" aria-label="Zdieľať dnešok" style={{ width: 40, height: 40, borderRadius: 12, background: "rgba(255,255,255,0.12)", color: "#fff", display: "flex", alignItems: "center", justifyContent: "center" }}><Icon name="share" size={18} /></button>
+              <button onClick={openChat} className="press" aria-label="Chat" style={{ width: 40, height: 40, borderRadius: 12, background: "rgba(52,199,89,0.22)", color: "#5FE38A", display: "flex", alignItems: "center", justifyContent: "center" }}><Icon name="chat" size={18} /></button>
+            </div>
           </div>
           <div style={{ marginTop: 12, display: "flex", gap: 8, flexWrap: "wrap" }}>
             {undeliveredN > 0 ? (
@@ -783,19 +871,29 @@ const App = () => {
       {/* floating dock */}
       <div style={{ position: "fixed", left: 0, right: 0, bottom: 0, height: 130, zIndex: 20, pointerEvents: "none",
         background: "linear-gradient(180deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.85) 55%, #FFFFFF 100%)" }} />
-      <div style={{ position: "fixed", left: 0, right: 0, bottom: "max(16px, env(safe-area-inset-bottom))", zIndex: 21, display: "flex", justifyContent: "center", padding: "0 16px" }}>
-        <div style={{ display: "flex", gap: 10, padding: 8, borderRadius: 26, background: "rgba(255,255,255,0.82)", backdropFilter: "blur(24px) saturate(180%)", WebkitBackdropFilter: "blur(24px) saturate(180%)", boxShadow: "0 14px 40px rgba(0,0,0,0.18), inset 0 1px 0 rgba(255,255,255,0.9)" }}>
-          {ORDER.map((k) => {
-            const s = SERVICES[k];
-            return (
-              <button key={k} onClick={() => setKeypad({ kind: "order", service: k })} className="press" aria-label={`Pridať ${s.name}`}
-                style={{ width: 92, height: 62, borderRadius: 19, background: s.grad, color: INK, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 2,
-                  boxShadow: `0 8px 20px ${s.glow}, inset 0 1px 0 rgba(255,255,255,0.45)` }}>
-                <Icon name={svcIcon[k]} size={22} />
-                <span style={{ fontSize: 12, fontWeight: 800, fontFamily: SANS }}>{s.name}</span>
-              </button>
-            );
-          })}
+      <div style={{ position: "fixed", left: 0, right: 0, bottom: "max(16px, env(safe-area-inset-bottom))", zIndex: 21, display: "flex", flexDirection: "column", alignItems: "center", gap: 12, padding: "0 16px" }}>
+        {quickOpen && <QuickPanel onPick={(msg) => { shareText(msg, showToast); }} />}
+        <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 9 }}>
+          <button onClick={() => setQuickOpen((v) => !v)} className="press" aria-label={quickOpen ? "Skryť rýchle správy" : "Rýchle správy"}
+            style={{ width: 36, height: 36, marginRight: 36, borderRadius: "50%",
+              background: "rgba(255,255,255,0.9)", backdropFilter: "blur(20px) saturate(180%)", WebkitBackdropFilter: "blur(20px) saturate(180%)",
+              boxShadow: "0 8px 20px rgba(0,0,0,0.18)", display: "flex", alignItems: "center", justifyContent: "center", color: P.dim,
+              transition: "transform 220ms ease" }}>
+            <Icon name={quickOpen ? "chevrondown" : "chevronup"} size={16} />
+          </button>
+          <div style={{ display: "flex", gap: 10, padding: 8, borderRadius: 26, background: "rgba(255,255,255,0.82)", backdropFilter: "blur(24px) saturate(180%)", WebkitBackdropFilter: "blur(24px) saturate(180%)", boxShadow: "0 14px 40px rgba(0,0,0,0.18), inset 0 1px 0 rgba(255,255,255,0.9)" }}>
+            {ORDER.map((k) => {
+              const s = SERVICES[k];
+              return (
+                <button key={k} onClick={() => setKeypad({ kind: "order", service: k })} className="press" aria-label={`Pridať ${s.name}`}
+                  style={{ width: 92, height: 62, borderRadius: 19, background: s.grad, color: INK, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 2,
+                    boxShadow: `0 8px 20px ${s.glow}, inset 0 1px 0 rgba(255,255,255,0.45)` }}>
+                  <Icon name={svcIcon[k]} size={22} />
+                  <span style={{ fontSize: 12, fontWeight: 800, fontFamily: SANS }}>{s.name}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
       </div>
 
